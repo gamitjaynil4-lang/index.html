@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -176,6 +177,10 @@ const VAULT_KEY = 'personalVaultEncrypted';
 const LEGACY_AUTH_KEY = 'personalVaultCredentials';
 const LEGACY_VAULT_KEY = 'personalVaultData';
 const PBKDF2_ITERATIONS = 310000;
+const IMAGE_DB_NAME = 'PersonalVaultImages';
+const IMAGE_DB_VERSION = 1;
+const IMAGE_STORE_NAME = 'images';
+const imageUrlCache = new Map();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -200,6 +205,69 @@ async function decryptVault(key,record){
   const plaintext=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(record.iv)},key,unb64(record.ciphertext));
   const data=JSON.parse(dec.decode(plaintext));
   return Array.isArray(data)?data:[];
+}
+
+function openImageDB(){
+  return new Promise((resolve,reject)=>{
+    const req=indexedDB.open(IMAGE_DB_NAME,IMAGE_DB_VERSION);
+    req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(IMAGE_STORE_NAME))req.result.createObjectStore(IMAGE_STORE_NAME)};
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error||new Error('Could not open image storage'));
+  });
+}
+
+async function putImage(blob,id=crypto.randomUUID()){
+  const db=await openImageDB();
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(IMAGE_STORE_NAME,'readwrite');
+    tx.objectStore(IMAGE_STORE_NAME).put(blob,id);
+    tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error||new Error('Could not store image'));
+  });
+  db.close();
+  return id;
+}
+
+async function getImage(id){
+  if(!id)return null;
+  if(imageUrlCache.has(id))return imageUrlCache.get(id);
+  const db=await openImageDB();
+  const blob=await new Promise((resolve,reject)=>{
+    const req=db.transaction(IMAGE_STORE_NAME,'readonly').objectStore(IMAGE_STORE_NAME).get(id);
+    req.onsuccess=()=>resolve(req.result||null); req.onerror=()=>reject(req.error);
+  });
+  db.close();
+  if(!blob)return null;
+  const url=URL.createObjectURL(blob);
+  imageUrlCache.set(id,url);
+  return url;
+}
+
+async function deleteStoredImage(id){
+  if(!id)return;
+  const db=await openImageDB();
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(IMAGE_STORE_NAME,'readwrite');
+    tx.objectStore(IMAGE_STORE_NAME).delete(id);
+    tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error);
+  });
+  db.close();
+  const url=imageUrlCache.get(id);
+  if(url){URL.revokeObjectURL(url);imageUrlCache.delete(id);}
+}
+
+async function migrateInlineImages(){
+  let changed=false;
+  for(const item of vault){
+    if(item.image && /^data:image\/(png|jpeg|webp|gif);base64,/i.test(item.image)){
+      const comma=item.image.indexOf(',');
+      const mime=(item.image.match(/^data:([^;]+);/i)||[])[1]||'image/jpeg';
+      const bytes=Uint8Array.from(atob(item.image.slice(comma+1)),c=>c.charCodeAt(0));
+      item.imageId=await putImage(new Blob([bytes],{type:mime}));
+      delete item.image;
+      changed=true;
+    }
+  }
+  return changed;
 }
 function getSecureAuth(){try{return JSON.parse(localStorage.getItem(AUTH_KEY)||'null')}catch{return null}}
 function getLegacyAuth(){try{return JSON.parse(localStorage.getItem(LEGACY_AUTH_KEY)||'null')}catch{return null}}
@@ -236,6 +304,7 @@ async function login(){
       const encrypted=JSON.parse(localStorage.getItem(VAULT_KEY)||'null');
       if(!encrypted) throw new Error('Encrypted vault missing');
       vault=await decryptVault(key,encrypted);
+      if(await migrateInlineImages()) await save();
     }else{
       // One-time migration from the old insecure demo format.
       if(user!==legacy.user || password!==legacy.password){setLoginMessage('Invalid username or password.');return}
@@ -315,46 +384,106 @@ async function saveItem(){
   const title=document.getElementById('title').value.trim();
   if(!title){toast('Title is required.');return}
   const imageFile=document.getElementById('imageFile').files[0];
-  if(imageFile && (!/^image\/(png|jpeg|webp|gif)$/i.test(imageFile.type) || imageFile.size>8*1024*1024)){
-    toast('Use PNG, JPG, WEBP or GIF under 8 MB.');return;
+  if(imageFile && (!/^image\/(png|jpeg|webp|gif)$/i.test(imageFile.type) || imageFile.size>20*1024*1024)){
+    toast('Use PNG, JPG, WEBP or GIF under 20 MB.');return;
   }
-  const finish=async(imageData='')=>{
-    const item={id:Date.now(),type,title,url:safeUrl(document.getElementById('url').value.trim()),content:document.getElementById('content').value.trim(),fileName:document.getElementById('fileName').value.trim(),image:imageData,favorite:false,created:new Date().toISOString()};
+
+  let imageId='';
+  try{
+    if(type==='image' && !imageFile){toast('Please select an image.');return}
+    if(imageFile) imageId=await putImage(imageFile);
+
+    const item={
+      id:Date.now(),type,title,
+      url:safeUrl(document.getElementById('url').value.trim()),
+      content:document.getElementById('content').value.trim(),
+      fileName:document.getElementById('fileName').value.trim(),
+      imageId,favorite:false,created:new Date().toISOString()
+    };
     vault.unshift(item);
-    try{await save();closeModal();clearForm();render();toast('Saved securely.')}catch{vault.shift();toast('Could not save securely.')} 
-  };
-  if(imageFile){const reader=new FileReader();reader.onload=()=>finish(reader.result);reader.readAsDataURL(imageFile)}else await finish();
+    try{
+      await save();
+      closeModal();clearForm();await render();toast('Saved securely.');
+    }catch(err){
+      vault.shift();
+      if(imageId)await deleteStoredImage(imageId);
+      throw err;
+    }
+  }catch(err){
+    console.error(err);
+    toast('Could not save the image. Try a smaller image or check browser storage permissions.');
+  }
 }
-function clearForm(){['title','url','content','fileName','imageFile'].forEach(id=>document.getElementById(id).value='');document.getElementById('imagePreview').innerHTML='';document.getElementById('imagePreview').classList.add('hidden')}
-function previewImage(input){const file=input.files[0],box=document.getElementById('imagePreview');if(!file){box.innerHTML='';box.classList.add('hidden');return}if(!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)||file.size>8*1024*1024){input.value='';box.innerHTML='';box.classList.add('hidden');toast('Use PNG, JPG, WEBP or GIF under 8 MB.');return}const reader=new FileReader();reader.onload=()=>{box.textContent='';const img=document.createElement('img');img.src=reader.result;img.alt='Selected image preview';box.appendChild(img);box.classList.remove('hidden')};reader.readAsDataURL(file)}
-async function toggleFav(id){const x=vault.find(i=>Number(i.id)===Number(id));if(x){x.favorite=!x.favorite;try{await save();render()}catch{ x.favorite=!x.favorite;toast('Vault is locked.')}}}
+
+function clearForm(){
+  ['title','url','content','fileName','imageFile'].forEach(id=>document.getElementById(id).value='');
+  document.getElementById('imagePreview').innerHTML='';
+  document.getElementById('imagePreview').classList.add('hidden');
+}
+
+function previewImage(input){
+  const file=input.files[0],box=document.getElementById('imagePreview');
+  if(!file){box.innerHTML='';box.classList.add('hidden');return}
+  if(!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)||file.size>20*1024*1024){
+    input.value='';box.innerHTML='';box.classList.add('hidden');
+    toast('Use PNG, JPG, WEBP or GIF under 20 MB.');return
+  }
+  const reader=new FileReader();
+  reader.onload=()=>{box.innerHTML='';const img=document.createElement('img');img.src=reader.result;img.alt='Selected image preview';box.appendChild(img);box.classList.remove('hidden')};
+  reader.readAsDataURL(file);
+}
+
+async function toggleFav(id){const x=vault.find(i=>Number(i.id)===Number(id));if(x){x.favorite=!x.favorite;try{await save();await render()}catch{ x.favorite=!x.favorite;toast('Vault is locked.')}}}
 async function deleteItem(id){
   const itemId=Number(id); if(!Number.isFinite(itemId))return;
   const index=vault.findIndex(i=>Number(i.id)===itemId); if(index===-1){toast('Item not found.');return}
   if(!confirm('Delete this item permanently?'))return;
   const [removed]=vault.splice(index,1);
-  try{await save();render();toast('Deleted securely.')}catch{vault.splice(index,0,removed);toast('Delete failed; item restored.')}
+  try{
+    await save();
+    if(removed.imageId)await deleteStoredImage(removed.imageId);
+    await render();
+    toast('Deleted securely.');
+  }catch{
+    vault.splice(index,0,removed);
+    toast('Delete failed; item restored.');
+  }
 }
 function esc(s=''){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m]))}
 function safeUrl(value){try{const u=new URL(value);return ['https:','http:'].includes(u.protocol)?u.href:''}catch{return ''}}
 function safeImageSrc(value){return /^data:image\/(png|jpeg|webp|gif);base64,/i.test(String(value))?value:''}
-function card(i){
-  const imageSrc=safeImageSrc(i.image);
-  let image=imageSrc?`<img class="item-image" src="${imageSrc}" alt="${esc(i.title)}" loading="lazy">`:'';
+async function card(i){
+  const imageSrc=await getImage(i.imageId);
+  const image=imageSrc?`<img class="item-image" src="${imageSrc}" alt="${esc(i.title)}" loading="lazy">`:'';
   let extra=i.type==='link'&&safeUrl(i.url)?`<div class="item-meta">${esc(safeUrl(i.url))}</div>`:i.type==='document'?`<div class="item-meta">📄 ${esc(i.fileName||'Document')}</div>`:i.type==='image'?`<div class="item-meta">🖼️ Image</div>`:`<div class="item-meta">${esc((i.content||'').slice(0,90))}</div>`;
   const open=safeUrl(i.url)?`<button class="small" onclick="window.open(${JSON.stringify(safeUrl(i.url))},'_blank','noopener,noreferrer')">Open</button>`:'';
   return `<div class="item"><div class="item-title">${i.type==='note'?'📝':i.type==='link'?'🔗':i.type==='document'?'📄':'🖼️'} ${esc(i.title)}</div>${image}${extra}<div class="item-actions"><button class="small" onclick="toggleFav(${Number(i.id)})">${i.favorite?'★ Unfavorite':'☆ Favorite'}</button>${open}<button class="small" onclick="deleteItem(${Number(i.id)})">Delete</button></div></div>`;
 }
-function list(el,arr){document.getElementById(el).innerHTML=arr.length?arr.map(card).join(''):'<div class="empty">Nothing here yet.</div>'}
-function render(){
+
+async function list(el,arr){
+  const node=document.getElementById(el);
+  if(!arr.length){node.innerHTML='<div class="empty">Nothing here yet.</div>';return}
+  const cards=await Promise.all(arr.map(card));
+  node.innerHTML=cards.join('');
+}
+
+async function render(){
   const q=document.getElementById('search').value.toLowerCase();
   const filtered=vault.filter(i=>(i.title+' '+i.content+' '+i.url+' '+i.fileName).toLowerCase().includes(q));
   document.getElementById('noteCount').textContent=vault.filter(i=>i.type==='note').length;
   document.getElementById('linkCount').textContent=vault.filter(i=>i.type==='link').length;
   document.getElementById('docCount').textContent=vault.filter(i=>i.type==='document').length;
   document.getElementById('favCount').textContent=vault.filter(i=>i.favorite).length;
-  list('favoriteGrid',filtered.filter(i=>i.favorite)); list('recentGrid',filtered.slice(0,6)); list('notesGrid',filtered.filter(i=>i.type==='note')); list('linksGrid',filtered.filter(i=>i.type==='link')); list('documentsGrid',filtered.filter(i=>i.type==='document')); list('imagesGrid',filtered.filter(i=>i.type==='image'));
+  await Promise.all([
+    list('favoriteGrid',filtered.filter(i=>i.favorite)),
+    list('recentGrid',filtered.slice(0,6)),
+    list('notesGrid',filtered.filter(i=>i.type==='note')),
+    list('linksGrid',filtered.filter(i=>i.type==='link')),
+    list('documentsGrid',filtered.filter(i=>i.type==='document')),
+    list('imagesGrid',filtered.filter(i=>i.type==='image'))
+  ]);
 }
+
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';setTimeout(()=>t.style.display='none',1800)}
 render();
 </script>
